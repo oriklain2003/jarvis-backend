@@ -1,23 +1,59 @@
 import asyncio
+import json
 import logging
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-# Configure root logger so all app.* loggers emit to console
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    datefmt="%H:%M:%S",
-)
+from app.config import settings
+
+
+# ---------------------------------------------------------------------------
+# Logging setup — JSON for production (CloudWatch), human-readable for dev
+# ---------------------------------------------------------------------------
+class _JSONFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        log_obj = {
+            "timestamp": self.formatTime(record, datefmt="%Y-%m-%dT%H:%M:%S"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info and record.exc_info[0] is not None:
+            log_obj["exception"] = self.formatException(record.exc_info)
+        return json.dumps(log_obj, default=str)
+
+
+def _setup_logging() -> None:
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+
+    handler = logging.StreamHandler(sys.stdout)
+
+    if settings.DEBUG:
+        handler.setFormatter(
+            logging.Formatter(
+                "%(asctime)s %(levelname)s [%(name)s] %(message)s",
+                datefmt="%H:%M:%S",
+            )
+        )
+    else:
+        handler.setFormatter(_JSONFormatter())
+        # Reduce noise from chatty libraries in production
+        for noisy in ("sqlalchemy.engine", "httpx", "httpcore"):
+            logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    root.addHandler(handler)
+
+
+_setup_logging()
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
-from zoneinfo import ZoneInfo
+from sqlalchemy import select, text
 
 from app.auth import decode_jwt
 from app.calendar.service import sync_active_users
-from app.config import settings
 from app.database import SessionLocal
 from app.models.notification import Notification, NotificationType
 from app.models.user import UserProfile
@@ -25,6 +61,7 @@ from app.routers import auth, calendar, chat, habits, notifications, planner, ta
 from app.services import conversation_service, notification_service
 from app.services.briefing_service import generate_morning_briefing, generate_evening_review
 from app.websocket import manager
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -248,16 +285,30 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Conversation title backfill error")
 
-    sync_task = asyncio.create_task(_background_sync_loop())
-    morning_task = asyncio.create_task(_morning_briefing_loop())
-    evening_task = asyncio.create_task(_evening_review_loop())
+    bg_tasks = {
+        "calendar_sync": asyncio.create_task(_background_sync_loop()),
+        "morning_briefing": asyncio.create_task(_morning_briefing_loop()),
+        "evening_review": asyncio.create_task(_evening_review_loop()),
+    }
+    logger.info("Started %d background tasks: %s", len(bg_tasks), list(bg_tasks.keys()))
+
     yield
-    for t in (sync_task, morning_task, evening_task):
+
+    # Graceful shutdown: cancel all background tasks and wait for them
+    logger.info("Shutting down — cancelling background tasks...")
+    for t in bg_tasks.values():
         t.cancel()
-        try:
-            await t
-        except asyncio.CancelledError:
-            pass
+
+    results = await asyncio.gather(*bg_tasks.values(), return_exceptions=True)
+    for name, result in zip(bg_tasks.keys(), results):
+        if isinstance(result, asyncio.CancelledError):
+            logger.info("Background task '%s' cancelled cleanly", name)
+        elif isinstance(result, Exception):
+            logger.error("Background task '%s' exited with error: %s", name, result)
+        else:
+            logger.info("Background task '%s' finished", name)
+
+    logger.info("Shutdown complete")
 
 
 app = FastAPI(title=settings.APP_NAME, version="0.1.0", lifespan=lifespan)
@@ -293,6 +344,24 @@ app.include_router(notifications.router)
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+
+@app.get("/health/ready")
+def readiness_check():
+    """Deep health check — verifies DB connectivity for App Runner readiness probe."""
+    try:
+        db = SessionLocal()
+        try:
+            db.execute(text("SELECT 1"))
+        finally:
+            db.close()
+        return {"status": "ok", "db": "connected"}
+    except Exception as exc:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "db": str(exc)},
+        )
 
 
 @app.websocket("/ws")
